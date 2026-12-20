@@ -94,4 +94,6 @@ colour flow (`start_cf`), cron/sleep timers, scenes.
 
 ## Licence
 
-MIT
+[MIT](LICENSE)
+
+Made by [Ahmet Altun](https://github.com/ahmetcanaltun).
