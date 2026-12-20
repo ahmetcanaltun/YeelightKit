@@ -31,7 +31,7 @@ public actor YeelightConnection {
         case connected
         /// Dropped unexpectedly and retrying. `attempt` counts from 1.
         case reconnecting(attempt: Int, of: Int)
-        /// Gave up. Only an explicit ``connect()`` will try again.
+        /// Gave up. Only an explicit ``connect(timeout:)`` will try again.
         case failed(String)
     }
 
@@ -60,6 +60,18 @@ public actor YeelightConnection {
 
     private var reconnectTask: Task<Void, Never>?
     private var reconnectAttempt = 0
+    /// Moves on with every ``close()`` — and so with every connect, which
+    /// closes first. Anything that suspended under an older value has been
+    /// superseded: it must neither publish a link state nor schedule a
+    /// reconnect, or it overwrites the attempt that replaced it.
+    private var generation = 0
+    /// The connect currently waiting for the device, so ``close()`` can end
+    /// it at once instead of leaving it to run into its deadline.
+    private var inFlight: ConnectAttempt?
+    /// The connection whose receive loop is running. A socket the device
+    /// closed cleanly can still read `.ready`; only one that is also being
+    /// read from is really connected, and only that one reports the next drop.
+    private var receiving: NWConnection?
     /// False once `close()` has been called, so the teardown that follows is not
     /// mistaken for a drop worth recovering from.
     private var wantsConnection = false
@@ -71,6 +83,10 @@ public actor YeelightConnection {
     /// between tries. Set to 0 to never reconnect. An explicit ``close()``
     /// always wins — it is treated as intent, not as a failure.
     public var maximumReconnectAttempts = 5
+
+    /// The deadline the last ``connect(timeout:)`` was given, kept so that
+    /// reconnecting after a drop waits exactly as long as the caller asked.
+    private(set) var connectTimeout: Duration = .seconds(4)
 
     public init(device: YeelightDevice) {
         self.device = device
@@ -86,13 +102,50 @@ public actor YeelightConnection {
     // MARK: - Lifecycle
 
     public var isConnected: Bool {
-        connection?.state == .ready
+        hasLiveConnection
     }
 
-    public func connect() async throws {
-        if connection?.state == .ready { return }
+    private var hasLiveConnection: Bool {
+        guard let connection, connection === receiving else { return false }
+        return connection.state == .ready
+    }
+
+    /// Whether an `NWConnection` is held at all, ready or not. For tests: a
+    /// failed attempt must leave this false, or it is still holding a slot.
+    var holdsConnection: Bool {
+        connection != nil
+    }
+
+    /// Opens the control connection.
+    ///
+    /// - Parameter timeout: how long to wait for the device to accept. An
+    ///   unreachable host does not fail by itself: the connection sits in
+    ///   `.preparing` or `.waiting` indefinitely (TCP's own `connectionTimeout`
+    ///   does not reliably end `.waiting`), so without a deadline of our own
+    ///   the caller would show "connecting" forever. A brief `.waiting` before
+    ///   the deadline is tolerated — Wi-Fi often waits for a moment on wake.
+    ///   Reconnecting after a drop uses the same value.
+    /// - Throws: ``YeelightError/timeout`` when the deadline passes,
+    ///   ``YeelightError/connectionFailed(_:)`` when the network gives up first.
+    ///   Either way the half-open connection is cancelled, so a failed attempt
+    ///   never keeps one of the device's four slots.
+    ///   A connect that is superseded — by ``close()`` or another connect —
+    ///   throws ``YeelightError/notConnected`` straight away and leaves the
+    ///   link to whoever superseded it.
+    public func connect(timeout: Duration = .seconds(4)) async throws {
+        try await open(timeout: timeout, reconnecting: false)
+    }
+
+    /// - Parameter reconnecting: an attempt made by the backoff, whose failure
+    ///   is not final — ``scheduleReconnect(reason:)`` decides what the link
+    ///   says next, so publishing `.failed` in between would tell observers
+    ///   the connection gave up when it has not.
+    private func open(timeout: Duration, reconnecting: Bool) async throws {
+        if hasLiveConnection { return }
         close()
+        let generation = self.generation
         wantsConnection = true
+        connectTimeout = timeout
         link = .connecting
 
         let parameters = NWParameters.tcp
@@ -108,30 +161,74 @@ public actor YeelightConnection {
         )
         self.connection = connection
 
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let resumed = OSAllocatedUnfairLockBox(false)
-            connection.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if resumed.testAndSet() { continuation.resume() }
-                case .failed(let error):
-                    if resumed.testAndSet() {
-                        continuation.resume(throwing: YeelightError.connectionFailed(error.localizedDescription))
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        // The state handler, the deadline and `close()` race; whichever is
+        // first resolves the attempt, the others find it already resolved.
+        let attempt = ConnectAttempt()
+        inFlight = attempt
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                attempt.arm(continuation)
+                connection.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        attempt.resolve(.success(()))
+                    case .failed(let error):
+                        attempt.resolve(.failure(YeelightError.connectionFailed(error.localizedDescription)))
+                    case .cancelled:
+                        attempt.resolve(.failure(YeelightError.notConnected))
+                    default:
+                        // `.waiting` included: it is not a verdict, only the
+                        // deadline is.
+                        break
                     }
-                case .cancelled:
-                    if resumed.testAndSet() {
-                        continuation.resume(throwing: YeelightError.notConnected)
-                    }
-                default:
-                    break
                 }
+                queue.asyncAfter(deadline: .now() + timeout.timeInterval) {
+                    attempt.resolve(.failure(YeelightError.timeout))
+                }
+                connection.start(queue: queue)
             }
-            connection.start(queue: .global(qos: .userInitiated))
+        } catch {
+            if inFlight === attempt { inFlight = nil }
+            guard self.generation == generation else {
+                // Superseded: the socket is ours to release, the link is not
+                // ours to touch.
+                connection.stateUpdateHandler = nil
+                connection.cancel()
+                throw YeelightError.notConnected
+            }
+            abandon(connection, reason: error.localizedDescription, publish: !reconnecting)
+            throw error
+        }
+        if inFlight === attempt { inFlight = nil }
+
+        // `close()` or another `connect()` may have run while this one was
+        // suspended; the connection that just became ready is then no longer
+        // ours to keep.
+        guard self.generation == generation, self.connection === connection else {
+            connection.stateUpdateHandler = nil
+            connection.cancel()
+            throw YeelightError.notConnected
         }
 
         reconnectAttempt = 0
         link = .connected
+        receiving = connection
         receiveLoop(on: connection)
+    }
+
+    /// Releases a connection that never made it to `.ready`.
+    ///
+    /// `.failed` and a missed deadline both leave the `NWConnection` alive
+    /// until it is cancelled, and a live one holds a device slot whether or not
+    /// it ever connected. The link only changes if this is still the current
+    /// connection, so a stale attempt cannot overwrite a newer one's state.
+    private func abandon(_ connection: NWConnection, reason: String, publish: Bool) {
+        connection.stateUpdateHandler = nil
+        connection.cancel()
+        guard self.connection === connection else { return }
+        self.connection = nil
+        if publish { link = .failed(reason) }
     }
 
     /// Cancels the connection and releases the device slot it holds.
@@ -140,9 +237,14 @@ public actor YeelightConnection {
     /// failure to recover from.
     public func close() {
         wantsConnection = false
+        generation &+= 1
         link = .disconnected
         reconnectTask?.cancel()
         reconnectTask = nil
+        // A connect still waiting for the device ends now, not at its deadline.
+        inFlight?.resolve(.failure(YeelightError.notConnected))
+        inFlight = nil
+        receiving = nil
         connection?.stateUpdateHandler = nil
         connection?.cancel()
         connection = nil
@@ -337,21 +439,32 @@ public actor YeelightConnection {
             guard let self else { return }
 
             if let error {
-                Task { await self.handleDisconnect(reason: error.localizedDescription) }
+                Task { await self.handleDisconnect(of: connection, reason: error.localizedDescription) }
                 return
             }
             if let data, !data.isEmpty {
                 Task { await self.ingest(data) }
             }
             if isComplete {
-                Task { await self.handleDisconnect(reason: "closed by device") }
+                Task { await self.handleDisconnect(of: connection, reason: "closed by device") }
             } else {
                 self.receiveLoop(on: connection)
             }
         }
     }
 
-    private func handleDisconnect(reason: String) {
+    private func handleDisconnect(of dropped: NWConnection, reason: String) {
+        // A socket this actor already closed or replaced reports its end too;
+        // that is not a drop of the current connection.
+        guard connection === dropped else { return }
+        // Released here rather than kept for the reconnect to replace: a
+        // socket the device closed cleanly can still read `.ready`, and one
+        // kept would pass for a live connection with nothing reading it.
+        dropped.stateUpdateHandler = nil
+        dropped.cancel()
+        connection = nil
+        receiving = nil
+        buffer.removeAll()
         for continuation in pending.values {
             continuation.resume(throwing: YeelightError.connectionFailed(reason))
         }
@@ -378,20 +491,36 @@ public actor YeelightConnection {
         link = .reconnecting(attempt: reconnectAttempt, of: maximumReconnectAttempts)
         let delay = Duration.seconds(2 * reconnectAttempt)
 
+        let generation = self.generation
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
-            await self?.finishReconnect()
+            await self?.finishReconnect(generation: generation)
         }
     }
 
-    private func finishReconnect() async {
+    private func finishReconnect(generation: Int) async {
+        // Closed or reconnected since this was scheduled: not ours any more,
+        // and `reconnectTask` may already be a newer one.
+        guard generation == self.generation else { return }
         reconnectTask = nil
-        guard wantsConnection, connection?.state != .ready else { return }
+        guard wantsConnection else { return }
+        guard !hasLiveConnection else {
+            // Already back, with a receive loop running. The link still says
+            // `.reconnecting` and has to be told, or observers show a live
+            // connection as recovering forever.
+            reconnectAttempt = 0
+            link = .connected
+            return
+        }
 
         do {
-            try await connect()
+            try await open(timeout: connectTimeout, reconnecting: true)
         } catch {
+            // The attempt's own `close()` moved the generation one on. Any
+            // further and someone closed or connected in the meantime, and
+            // the link is theirs.
+            guard wantsConnection, self.generation == generation + 1 else { return }
             // A failure here does *not* land back in `handleDisconnect`: a
             // connect that never reaches `.ready` never arms the receive loop,
             // so without this the backoff stops silently after a single try.
@@ -445,19 +574,44 @@ public actor YeelightConnection {
     }
 }
 
-/// Minimal lock used only to make a connection continuation resume once.
-private final class OSAllocatedUnfairLockBox: @unchecked Sendable {
-    private var value: Bool
+private extension Duration {
+    /// For `DispatchTime` arithmetic, which predates `Duration`.
+    var timeInterval: TimeInterval {
+        let (seconds, attoseconds) = components
+        return TimeInterval(seconds) + TimeInterval(attoseconds) / 1e18
+    }
+}
+
+/// One connect waiting for its verdict: the device, the deadline or `close()`.
+///
+/// Resolves exactly once, whichever comes first, and also when the verdict
+/// arrives before the continuation is armed.
+private final class ConnectAttempt: @unchecked Sendable {
     private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var outcome: Result<Void, Error>?
 
-    init(_ value: Bool) { self.value = value }
-
-    /// Returns true exactly once.
-    func testAndSet() -> Bool {
+    func arm(_ continuation: CheckedContinuation<Void, Error>) {
         lock.lock()
-        defer { lock.unlock() }
-        if value { return false }
-        value = true
-        return true
+        guard let outcome else {
+            self.continuation = continuation
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        continuation.resume(with: outcome)
+    }
+
+    func resolve(_ result: Result<Void, Error>) {
+        lock.lock()
+        guard outcome == nil else {
+            lock.unlock()
+            return
+        }
+        outcome = result
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume(with: result)
     }
 }
